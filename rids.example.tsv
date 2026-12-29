@@ -1,0 +1,4 @@
+# Optional Radio Unit ID (RID) aliases (tab-separated: RID<TAB>Alias)
+# You can also double-click any unit in the UID tab inside LinScan-OP25 to tag it live.
+100101	Dispatch Console 1
+200101	Engine 1

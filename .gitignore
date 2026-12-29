@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+recordings/
+ui_state.json
+*_activity.log
+*.tmp.*
+config.json
+talkgroups.tsv
+rids.tsv
+white.tsv
+black.tsv
+favorites.tsv
