@@ -2,11 +2,13 @@
 
 A lightweight, native Linux desktop virtual scanner, activity logger, unit ID (RID) alias manager, and isolated MP3 call recorder for **[Boatbod OP25](https://github.com/boatbod/op25)** (`multi_rx.py`).
 
+![LinScan-OP25 Dashboard](screenshot.png)
+
 > **Unofficial Third-Party Frontend:** LinScan-OP25 is an independent community GUI built to work alongside your existing Boatbod OP25 installation. It does not bundle or modify OP25 — all P25 demodulation and trunking is performed by [Boatbod OP25](https://github.com/boatbod/op25).
 
 ## Features
 
-- **Scanner-Style LCD Faceplate (28 Themes):** Backlit classic scanner LCDs and dark night-mode high-contrast palettes (`[C]` to cycle, saved automatically), live signal/tuning-error meter, TSBK rate, NAC/WACN/SYSID display, and fullscreen mode (`F11`).
+- **Scanner-Style LCD Faceplate (28 Themes):** Backlit classic scanner LCDs and dark night-mode high-contrast palettes (`[B]` / `Shift+B` to cycle, saved automatically), live signal/tuning-error meter, TSBK rate, NAC/WACN/SYSID display, and fullscreen mode (`F11`).
 - **Works With Any OP25 `multi_rx.py` JSON Config:** Pass any OP25 JSON config file on the command line (`./linscan_op25.py your_config.json`). Automatically reads your system name, control channels, HTTP terminal URL/port, talkgroup tags TSV, radio ID tags TSV, whitelist, and blacklist.
 - **3 Live Activity Tabs:**
   - **Summary / Channel Hits:** Per-talkgroup hit counts, cumulative airtime, last UID, and color-coded department classification (Law Enforcement, Fire/EMS, DNR/Parks, Public Works).
@@ -15,7 +17,7 @@ A lightweight, native Linux desktop virtual scanner, activity logger, unit ID (R
 - **Isolated Audio Recording (`REC: ● ISO`):** Creates a private `op25_isolated` PulseAudio/PipeWire virtual sink with a speaker loopback so desktop notifications and browser audio never bleed into your scanner recordings, plus automatic continuous and per-call MP3 recording with 3-day retention pruning.
 - **Hold, Lockout, Favorites & Live Search:**
   - `[H]` Hold / release a talkgroup (synced cleanly with OP25's whitelist & HTTP hold state)
-  - `[S]` Lock out (avoid) talkgroups to your blacklist TSV
+  - `[S]` Temp-skip active talkgroup; `[X]` lock out (avoid) talkgroups to your blacklist TSV; `[C]` clear lockouts
   - `[F]` / `[E]` Favorites mode with an interactive talkgroup picker saved to `favorites.tsv`
   - Live `FILTER:` search box and natural column sorting across all tabs
 - **Freeze-Resistant & Self-Healing:** Cached LCD redraws, persistent HTTP/1.1 keep-alive polling, 25-second OP25 stall watchdog with automatic restart, and bounded table caps.
@@ -80,12 +82,15 @@ See [`config.example.json`](config.example.json), [`talkgroups.example.tsv`](tal
 | Key | Action |
 | :--- | :--- |
 | `H` | Hold / Resume selected or active talkgroup |
-| `S` | Skip / Lock out selected or active talkgroup |
+| `S` | Temporary skip active talkgroup |
+| `X` | Permanent lockout (avoid) to blacklist TSV |
+| `C` | Clear all lockouts |
 | `F` | Toggle Favorites scan mode |
 | `E` | Edit Favorites list |
-| `C` | Cycle LCD backlight theme (28 themes) |
+| `B` / `Shift+B` | Cycle LCD backlight theme forward / backward (28 themes) |
 | `R` | Reload talkgroup / RID / lockout files |
 | `L` | Clear session logs |
+| `Q` | Quit cleanly |
 | `F11` | Toggle fullscreen |
 
 ## Running the Automated Tests
