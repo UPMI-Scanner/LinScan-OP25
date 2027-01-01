@@ -48,6 +48,7 @@ MAX_UID_ROWS = 1500
 OP25_URL = "http://127.0.0.1:8080"
 CALL_GAP_SEC = 5.0
 VOICE_ACTIVE_HOLD_SEC = 3.2
+TSBK_STALL_TIMEOUT_SEC = 60.0
 
 # Curated LCD color themes: (name, bg_hex, fg_hex, border_hex)
 # First 12 preserve original indices for existing ui_state.json compatibility.
@@ -374,9 +375,11 @@ class OP25Engine:
 
         self.op_lock = threading.Lock()
         self.rec_lock = threading.Lock()
+        self._cmd_lock = threading.Lock()
         self.stop_evt = threading.Event()
 
         self.http_ok = True
+        self.cc_stalled = False
         self.last_http_ok = time.monotonic()
         self.last_tsbk_adv = time.monotonic()
         self.voice_recent_until = 0.0
@@ -396,6 +399,9 @@ class OP25Engine:
         self.tsbk_rate = 0.0
         self.err_hz = 0
         self.enc = False
+        self.emerg = False
+        self.live_tdma: int | None = None
+        self.live_site = ""
         self.op25_hold_tgid = 0
         self.live_cc_hz = next(iter(self.cfg_info["cc_hz"]), 0)
         self.live_nac: str = self.cfg_info["nac"]
@@ -413,13 +419,22 @@ class OP25Engine:
 
     def send_http(self, cmd: str, arg1: int = 0, arg2: int = 0) -> None:
         """Queue an OP25 control command to be delivered in order without blocking the UI."""
+        item = (cmd, int(arg1), int(arg2))
         try:
-            self._cmd_q.put_nowait((cmd, int(arg1), int(arg2)))
+            self._cmd_q.put_nowait(item)
         except queue.Full:
-            pass
-        if self._cmd_th is None or not self._cmd_th.is_alive():
-            self._cmd_th = threading.Thread(target=self._cmd_worker, name="op25-cmd", daemon=True)
-            self._cmd_th.start()
+            try:
+                self._cmd_q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._cmd_q.put_nowait(item)
+            except queue.Full:
+                pass
+        with self._cmd_lock:
+            if self._cmd_th is None or not self._cmd_th.is_alive():
+                self._cmd_th = threading.Thread(target=self._cmd_worker, name="op25-cmd", daemon=True)
+                self._cmd_th.start()
 
     def _cmd_worker(self) -> None:
         while not self.stop_evt.is_set():
@@ -428,25 +443,29 @@ class OP25Engine:
             except queue.Empty:
                 continue
             payload = json.dumps([{"command": cmd, "arg1": arg1, "arg2": arg2}]).encode("utf-8")
-            conn: http.client.HTTPConnection | None = None
-            try:
-                conn = http.client.HTTPConnection(self._http_host, self._http_port, timeout=0.6)
-                conn.request(
-                    "POST",
-                    self._http_path,
-                    body=payload,
-                    headers={"Content-Type": "application/json", "Connection": "close"},
-                )
-                resp = conn.getresponse()
-                resp.read()
-            except Exception:
-                pass
-            finally:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
+            for attempt in range(2):
+                conn: http.client.HTTPConnection | None = None
+                try:
+                    conn = http.client.HTTPConnection(self._http_host, self._http_port, timeout=0.6)
+                    conn.request(
+                        "POST",
+                        self._http_path,
+                        body=payload,
+                        headers={"Content-Type": "application/json", "Connection": "close"},
+                    )
+                    resp = conn.getresponse()
+                    resp.read()
+                    if resp.status == 200:
+                        break
+                except Exception:
+                    if attempt == 0 and not self.stop_evt.is_set():
+                        self.stop_evt.wait(0.15)
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
 
     def _http_post_poll(self, payload: bytes) -> str:
         """Reuse a single HTTP/1.1 keep-alive connection for low-overhead polling."""
@@ -555,10 +574,10 @@ class OP25Engine:
                     pass
 
     def _kill_stale_op25(self) -> None:
-        """Terminate any stale multi_rx.py specifically running this config."""
+        """Terminate any stale Python multi_rx.py specifically running this config."""
         if not shutil.which("pkill"):
             return
-        pat = f"multi_rx\\.py.*{re.escape(self.cfg)}"
+        pat = f"python.*multi_rx\\.py.*-c\\s+{re.escape(self.cfg)}(\\s|$)"
         try:
             subprocess.run(["pkill", "-f", pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0)
         except Exception:
@@ -755,6 +774,7 @@ class OP25Engine:
         # Boatbod OP25 multi_rx.py expects command "update" (not "get_update")
         poll_body = b'[{"command": "update", "arg1": 0, "arg2": 0}]'
         last_op_rst = -999.0
+        op_rst_cooldown = 12.0
         last_rec_rst = -999.0
         last_rate_t = time.monotonic()
         last_tsbk_n = 0
@@ -778,10 +798,22 @@ class OP25Engine:
                 self.rec_ok = self.rec_proc is not None
 
             op_dead = self.op25_proc is not None and self.op25_proc.poll() is not None
-            if (op_dead or (now - self.last_http_ok) > 25.0) and (now - last_op_rst) > 8.0:
+            http_stalled = (now - self.last_http_ok) > 25.0
+            tsbk_stalled = (
+                self.op25_proc is not None
+                and self.tsbks > 0
+                and now >= self.voice_recent_until
+                and (now - self.last_tsbk_adv) > TSBK_STALL_TIMEOUT_SEC
+            )
+            self.cc_stalled = tsbk_stalled
+            if (op_dead or http_stalled or tsbk_stalled) and (now - last_op_rst) > op_rst_cooldown:
                 last_op_rst = now
+                op_rst_cooldown = min(op_rst_cooldown * 1.5, 60.0)
                 self.restarts += 1
                 self.http_ok = False
+                self.tsbks = 0
+                self.tsbk_rate = 0.0
+                last_tsbk_n = 0
                 self.start_op25()
                 continue
 
@@ -796,6 +828,8 @@ class OP25Engine:
                     dt = now - last_rate_t
                     if n != self.tsbks:
                         self.last_tsbk_adv = now
+                        self.cc_stalled = False
+                        op_rst_cooldown = 12.0
                     if dt >= 1.0:
                         if n >= last_tsbk_n:
                             self.tsbk_rate = (n - last_tsbk_n) / dt
@@ -847,6 +881,14 @@ class OP25Engine:
                 if v.get("sysid") is not None:
                     if hx := _fmt_hex(v["sysid"], 3):
                         self.live_sysid = hx
+                rfid = v.get("rfid")
+                stid = v.get("stid")
+                cs = str(v.get("callsign") or "").strip()
+                if rfid is not None and stid is not None:
+                    site_txt = f"Site {rfid}.{stid}"
+                    self.live_site = f"{site_txt} ({cs})" if cs else site_txt
+                elif cs:
+                    self.live_site = cs
                 fdata = v.get("frequency_data")
                 if isinstance(fdata, dict):
                     for finfo in fdata.values():
@@ -879,6 +921,9 @@ class OP25Engine:
                     except (TypeError, ValueError):
                         pass
                 self.enc = bool(v.get("encrypted", 0))
+                self.emerg = bool(v.get("emergency", 0))
+                tdma_val = v.get("tdma")
+                self.live_tdma = int(tdma_val) if isinstance(tdma_val, int) else None
                 hold_tg = int(v.get("hold_tgid") or 0)
                 self.op25_hold_tgid = hold_tg
 
@@ -910,9 +955,11 @@ class OP25Engine:
                 fq = f"{freq_hz / 1e6:.6f}" if freq_hz > 0 else ""
                 nt = datetime.datetime.now().strftime("%H:%M:%S")
                 srcaddr = int(v.get("srcaddr") or 0)
+                srctag = str(v.get("srctag") or "").replace("|", " ").strip()
+                emerg_flag = "1" if self.emerg else "0"
                 self.voice_recent_until = time.monotonic() + 4.0
                 try:
-                    self.msg_q.put_nowait(f"HTTP|{nt}|{tgid_int}|{fq}|{srcaddr}")
+                    self.msg_q.put_nowait(f"HTTP|{nt}|{tgid_int}|{fq}|{srcaddr}|{emerg_flag}|{srctag}")
                 except queue.Full:
                     pass
 
@@ -993,6 +1040,7 @@ class LinScanApp(tk.Tk):
         self.c_idx = self._load_saved_theme_idx()
         self._theme_toast_until = 0.0
         self._fav_win: tk.Toplevel | None = None
+        self._flt_job: str | None = None
         self._last_lcd_sz = (0, 0)
         self._ui_c: dict[str, tuple] = {}
         self._hidden: dict[ttk.Treeview, list[str]] = {}
@@ -1183,7 +1231,7 @@ class LinScanApp(tk.Tk):
         )
         self.flt_ent = tk.Entry(fb, width=22, bg="#181818", fg="#FFF", insertbackground="#FFF", font=("monospace", 10))
         self.flt_ent.pack(side=tk.LEFT)
-        self.flt_ent.bind("<KeyRelease>", lambda _e: self._apply_flt())
+        self.flt_ent.bind("<KeyRelease>", lambda _e: self._schedule_flt())
         tk.Button(
             fb,
             text="CLR",
@@ -1274,7 +1322,13 @@ class LinScanApp(tk.Tk):
         sb = tk.Scrollbar(f, command=tr.yview)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
         tr.config(yscrollcommand=sb.set)
-        for k, bg in [("law", "#DCEBFF"), ("fire", "#FFE0E0"), ("dnr", "#DCF5DC"), ("other", "#FFF8D6")]:
+        for k, bg in [
+            ("law", "#DCEBFF"),
+            ("fire", "#FFE0E0"),
+            ("dnr", "#DCF5DC"),
+            ("other", "#FFF8D6"),
+            ("emerg", "#FF9999"),
+        ]:
             tr.tag_configure(k, background=bg, foreground="#000000")
         self._hidden[tr] = []
         return tr
@@ -1398,7 +1452,16 @@ class LinScanApp(tk.Tk):
             return True
         return q in " ".join(str(x) for x in vals).lower()
 
+    def _schedule_flt(self) -> None:
+        if self._flt_job is not None:
+            try:
+                self.after_cancel(self._flt_job)
+            except Exception:
+                pass
+        self._flt_job = self.after(120, self._apply_flt)
+
     def _apply_flt(self) -> None:
+        self._flt_job = None
         q = self.flt_ent.get().strip().lower()
         tr = self._active_tree()
         hidden = self._hidden.setdefault(tr, [])
@@ -1803,6 +1866,8 @@ class LinScanApp(tk.Tk):
 
         event_uid = ""
         event_freq = ""
+        event_emerg = False
+        event_srctag = ""
         if ln.startswith("HTTP|"):
             parts = ln.split("|")
             if len(parts) < 5:
@@ -1814,6 +1879,10 @@ class LinScanApp(tk.Tk):
                 event_freq = fmt_freq(fq, self.default_cc_mhz)
             if u and u != "0":
                 event_uid = u
+            if len(parts) >= 6:
+                event_emerg = parts[5] == "1"
+            if len(parts) >= 7:
+                event_srctag = parts[6].strip()
         else:
             m = VOICE_RE.search(ln)
             if not m:
@@ -1824,6 +1893,9 @@ class LinScanApp(tk.Tk):
                 event_freq = fmt_freq(fm.group(1), self.default_cc_mhz)
             if um and um.group(1) != "0":
                 event_uid = um.group(1)
+
+        if event_uid and event_srctag and event_uid not in self.rids:
+            self.rids[event_uid] = event_srctag
 
         now_m = time.monotonic() if now_mono is None else now_mono
         prev_m = self._call_last_mono.get(tg)
@@ -1861,6 +1933,9 @@ class LinScanApp(tk.Tk):
 
         ag = self.agencies.get(tg, f"Unknown ({tg})")
         tag, dep = classify_dept(ag)
+        if event_emerg:
+            tag = "emerg"
+            dep = f"EMERGENCY // {dep}"
 
         tot_s = int(round(self.tots.get(tg, 0.0)))
         tot_dur = f"{tot_s // 60:02d}:{tot_s % 60:02d}"
@@ -1963,10 +2038,14 @@ class LinScanApp(tk.Tk):
         for i, b in enumerate(self.s_bars):
             self._sc(f"b{i}", b, fill=fg if i < lvl else "")
         enc = " [ENC]" if self.eng.enc and act else ""
+        emg = " [EMERG]" if self.eng.emerg and act else ""
+        slot = f" [S{self.eng.live_tdma + 1}]" if (act and self.eng.live_tdma in (0, 1)) else ""
         if not self.eng.http_ok:
             sig = "SIGNAL: OP25 RESTARTING..."
+        elif self.eng.cc_stalled:
+            sig = "SIGNAL: CC STALL — RESTARTING..."
         elif act:
-            sig = f"RX ACTIVE | ERR: {err:+d}Hz{enc}"
+            sig = f"RX ACTIVE | ERR: {err:+d}Hz{slot}{enc}{emg}"
         elif rate > 0:
             sig = f"CC LOCK: {rate:.0f} TSBK/s | ERR: {err:+d}Hz"
         else:
@@ -1976,6 +2055,19 @@ class LinScanApp(tk.Tk):
     def _poll(self) -> None:
         if self._quitting:
             return
+        try:
+            self._poll_tick()
+        except Exception:
+            pass
+        finally:
+            if not self._quitting:
+                try:
+                    if self.winfo_exists():
+                        self.after(100, self._poll)
+                except tk.TclError:
+                    pass
+
+    def _poll_tick(self) -> None:
         drained = 0
         while drained < 100:
             try:
@@ -1997,11 +2089,12 @@ class LinScanApp(tk.Tk):
         )
         cc_mhz = f"{self.eng.live_cc_hz / 1e6:.4f}" if self.eng.live_cc_hz else self.default_cc_mhz
         cc_disp = f"{cc_mhz} MHz" if cc_mhz != "---" else "---"
+        site_part = f" | {self.eng.live_site}" if self.eng.live_site else ""
         rst = self.eng.restarts
         self._sc(
             "tow",
             self.l_tow,
-            text=f"CONTROL CH: {cc_disp} | TSBKs: {self.eng.tsbks}" + (f" | RST: {rst}" if rst else ""),
+            text=f"CONTROL CH: {cc_disp}{site_part} | TSBKs: {self.eng.tsbks}" + (f" | RST: {rst}" if rst else ""),
         )
 
         if now_m >= self._theme_toast_until:
@@ -2026,7 +2119,7 @@ class LinScanApp(tk.Tk):
                 self._sc("met", self.l_met, text=f"TGID: -----    UID: (---)    FREQ: {cc_disp}")
 
         if act:
-            st_tx, st_fg = "- VOICE ACTIVE -", "#FF3333"
+            st_tx, st_fg = ("- EMERGENCY -" if self.eng.emerg else "- VOICE ACTIVE -"), "#FF3333"
         elif self.hold_on:
             st_tx, st_fg = "- HOLDING -", "#FFFF00"
         elif self.night_on:
@@ -2034,7 +2127,6 @@ class LinScanApp(tk.Tk):
         else:
             st_tx, st_fg = "- SCANNING -", "#39FF14"
         self._sl("st", self.st_lbl, text=st_tx, fg=st_fg)
-        self.after(100, self._poll)
 
     def on_quit(self) -> None:
         if self._quitting:

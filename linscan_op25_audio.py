@@ -226,11 +226,16 @@ class CallClipRecorder:
             self._started = now
             self._last_snd = 0.0
             lc, lr, lt = self._last_done
-            pre = b"".join(self._pre)
             if lc == cid and (now - lt) < LAST_DONE_TTL and lr:
-                self._buf = bytearray(lr[: MAX_PCM_BYTES - 65536] + pre)
+                # Only append the non-overlapping tail of pre-roll since finish_call()
+                # to avoid duplicating up to 1.15s of audio in stitched clips.
+                gap_s = max(0.0, now - lt)
+                chunk_dur = CHUNK_BYTES / (RATE * 2)
+                keep_chunks = min(len(self._pre), int(gap_s / chunk_dur))
+                tail = b"".join(list(self._pre)[-keep_chunks:]) if keep_chunks > 0 else b""
+                self._buf = bytearray(lr[: MAX_PCM_BYTES - 65536] + tail)
             else:
-                self._buf = bytearray(pre)
+                self._buf = bytearray(b"".join(self._pre))
             self._last_done = ("", b"", 0.0)
         return prev
 
@@ -409,7 +414,16 @@ class ClipUI:
         except tk.TclError:
             return
         if pth:
-            self.clips[cid] = Path(pth)
+            new_path = Path(pth)
+            old_path = self.clips.get(cid)
+            if old_path is not None and old_path != new_path:
+                # Clean up superseded partial clip when a resumed call re-encodes full audio
+                try:
+                    if self._cur != cid:
+                        old_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self.clips[cid] = new_path
         self._set_cell(cid, lbl)
 
     def drop(self, cid: str) -> None:

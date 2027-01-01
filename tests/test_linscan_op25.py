@@ -765,6 +765,95 @@ class TestAppLogicHeadless(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_clip_stitch_no_duplicate_overlap_and_orphan_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            q: queue.Queue = queue.Queue()
+            rec = audio_mod.CallClipRecorder(Path(td), q)
+            # Fill pre-roll with 10 distinct 1024-byte chunks (~320 ms)
+            for i in range(10):
+                rec._pre.append(bytes([i + 1]) * audio_mod.CHUNK_BYTES)
+            rec.begin_call("c_9", "1001", "Police")
+            # Simulate finish_call immediately followed by resume within 10ms (0 gap chunks)
+            with rec._lock:
+                rec._last_done = ("c_9", b"A" * 4096, time.monotonic())
+                rec._cid = None
+            rec.begin_call("c_9", "1001", "Police")
+            # Buffer must NOT duplicate the full 10-chunk pre-roll when gap is ~0s
+            self.assertLess(len(rec._buf), 4096 + 2 * audio_mod.CHUNK_BYTES)
+
+            # ClipUI.on_clip should unlink superseded partial MP3 when same cid gets a newer file
+            cui = object.__new__(audio_mod.ClipUI)
+            cui.ht = FakeTreeview(["time", "clip"])
+            cui.ht.insert("", 0, iid="c_9", values=("12:00:00 PM", "● REC"))
+            cui.clips = {}
+            cui.txt = {}
+            cui.tags = {}
+            cui._cur = None
+            p1 = Path(td) / "part1.mp3"
+            p2 = Path(td) / "full.mp3"
+            p1.write_bytes(b"1111")
+            p2.write_bytes(b"22222222")
+            cui.on_clip(f"CLIP|c_9|▶ 0:02|{p1}")
+            self.assertTrue(p1.exists())
+            cui.on_clip(f"CLIP|c_9|▶ 0:05|{p2}")
+            self.assertFalse(p1.exists(), "Superseded partial clip should be removed")
+            self.assertTrue(p2.exists())
+            self.assertEqual(cui.clips["c_9"], p2)
+
+    def test_site_callsign_emergency_tdma_and_srctag_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app = self._make_stub_app(Path(td))
+            payload = json.dumps([
+                {
+                    "json_type": "trunk_update",
+                    "0": {
+                        "tsbks": 500,
+                        "rxchan": 853900000,
+                        "nac": 0x799,
+                        "wacn": 0x92493,
+                        "sysid": 0x796,
+                        "rfid": 6,
+                        "stid": 20,
+                        "callsign": "WPUX231",
+                        "frequency_data": {"851900000": {"type": "voice", "tgids": [1001]}},
+                    },
+                },
+                {
+                    "json_type": "channel_update",
+                    "0": {
+                        "freq": 851900000,
+                        "tgid": 1001,
+                        "tag": "County Police Dispatch",
+                        "srcaddr": 6009429,
+                        "srctag": "Station 80 Dispatch",
+                        "encrypted": 0,
+                        "emergency": 1,
+                        "tdma": 0,
+                        "hold_tgid": 0,
+                        "error": 40,
+                    },
+                },
+            ])
+            app.eng._process_http_json(payload)
+            self.assertEqual(app.eng.live_site, "Site 6.20 (WPUX231)")
+            self.assertTrue(app.eng.emerg)
+            self.assertEqual(app.eng.live_tdma, 0)
+
+            msg = app.msg_q.get_nowait()
+            app._parse(msg, now_mono=50.0)
+            self.assertEqual(app.rids.get("6009429"), "Station 80 Dispatch")
+            self.assertEqual(app.h_tree.item("c_1", "tags"), ("emerg",))
+            self.assertIn("EMERGENCY //", app.h_tree.set("c_1", "dept"))
+
+            app._sync_lcd(act=True)
+            sig_txt = app.lcd.items[app.l_sig]["text"]
+            self.assertIn("[S1]", sig_txt)
+            self.assertIn("[EMERG]", sig_txt)
+
+            app.eng.cc_stalled = True
+            app._sync_lcd(act=False)
+            self.assertIn("CC STALL", app.lcd.items[app.l_sig]["text"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
