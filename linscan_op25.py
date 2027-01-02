@@ -25,9 +25,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 APP_DIR = Path(__file__).resolve().parent
 REC_DIR = APP_DIR / "recordings"
-REC_DIR.mkdir(parents=True, exist_ok=True)
 CLIPS_DIR = REC_DIR / "clips"
-CLIPS_DIR.mkdir(parents=True, exist_ok=True)
 
 from linscan_op25_audio import CallClipRecorder, ClipUI
 
@@ -37,8 +35,6 @@ RID_FILE = APP_DIR / "rids.tsv"
 WHITE_FILE = APP_DIR / "white.tsv"
 BLACK_FILE = APP_DIR / "black.tsv"
 FAV_FILE = APP_DIR / "favorites.tsv"
-if not FAV_FILE.exists() and (APP_DIR / "night_mode.tsv").exists():
-    (APP_DIR / "night_mode.tsv").replace(FAV_FILE)
 NIGHT_FILE = FAV_FILE  # alias
 ISO_SINK = "op25_isolated"
 STATE_FILE = APP_DIR / "ui_state.json"
@@ -111,10 +107,42 @@ FIRE_RE = re.compile(
 
 
 def atomic_write(path: Path, text: str) -> None:
-    """Write text atomically to avoid partial reads by OP25 or corruption."""
+    """Write text atomically (flush + fsync + replace) to prevent corruption or partial OP25 reads."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fp:
+            fp.write(text)
+            fp.flush()
+            os.fsync(fp.fileno())
+        tmp.replace(path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _safe_int(val: object, default: int = 0) -> int:
+    try:
+        return int(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def _ensure_runtime_dirs() -> None:
+    for d in (REC_DIR, CLIPS_DIR):
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    try:
+        legacy_night = APP_DIR / "night_mode.tsv"
+        if not FAV_FILE.exists() and legacy_night.exists():
+            legacy_night.replace(FAV_FILE)
+    except OSError:
+        pass
 
 
 def _resolve_app_file(raw: str | None, fallback: Path) -> Path:
@@ -411,10 +439,13 @@ class OP25Engine:
         self.restarts = 0
         self.rec_restarts = 0
         self.rec_ok = False
+        self._rec_started = False
+        self.has_ffmpeg = bool(shutil.which("ffmpeg"))
         self._iso_mods: list[str] = []
         self.audio_iso = False
         self._iso_mon: str | None = None
 
+        _ensure_runtime_dirs()
         self.clipper = CallClipRecorder(CLIPS_DIR, msg_q)
 
     def send_http(self, cmd: str, arg1: int = 0, arg2: int = 0) -> None:
@@ -718,13 +749,15 @@ class OP25Engine:
         with self.rec_lock:
             if self.stop_evt.is_set():
                 return
+            self._rec_started = True
             self.date_s = datetime.date.today().strftime("%Y-%m-%d")
             self.start_s = datetime.datetime.now().strftime("%I-%M%p")
             self.wip_mp3 = REC_DIR / f"{self.date_s}_Recording_InProgress.mp3"
             self._prune_old()
             mon = self._setup_iso_audio()
             self.clipper.start(mon)
-            if not shutil.which("ffmpeg"):
+            self.has_ffmpeg = bool(shutil.which("ffmpeg"))
+            if not self.has_ffmpeg:
                 self.rec_ok = False
                 return
             af = (
@@ -788,14 +821,16 @@ class OP25Engine:
             if datetime.date.today().strftime("%Y-%m-%d") != self.date_s:
                 self.start_rec()
 
-            if self.rec_proc and self.rec_proc.poll() is not None:
+            if not self.has_ffmpeg or not self._rec_started:
+                self.rec_ok = False
+            elif self.rec_proc is None or self.rec_proc.poll() is not None:
                 self.rec_ok = False
                 if (now - last_rec_rst) > 5.0:
                     last_rec_rst = now
                     self.rec_restarts += 1
                     self.start_rec()
             else:
-                self.rec_ok = self.rec_proc is not None
+                self.rec_ok = True
 
             op_dead = self.op25_proc is not None and self.op25_proc.poll() is not None
             http_stalled = (now - self.last_http_ok) > 25.0
@@ -924,16 +959,13 @@ class OP25Engine:
                 self.emerg = bool(v.get("emergency", 0))
                 tdma_val = v.get("tdma")
                 self.live_tdma = int(tdma_val) if isinstance(tdma_val, int) else None
-                hold_tg = int(v.get("hold_tgid") or 0)
+                hold_tg = _safe_int(v.get("hold_tgid"), 0)
                 self.op25_hold_tgid = hold_tg
 
                 tgid_raw = v.get("tgid")
                 if not tgid_raw:
                     continue
-                try:
-                    tgid_int = int(tgid_raw)
-                except (TypeError, ValueError):
-                    continue
+                tgid_int = _safe_int(tgid_raw, 0)
                 if tgid_int <= 0:
                     continue
 
@@ -954,7 +986,7 @@ class OP25Engine:
 
                 fq = f"{freq_hz / 1e6:.6f}" if freq_hz > 0 else ""
                 nt = datetime.datetime.now().strftime("%H:%M:%S")
-                srcaddr = int(v.get("srcaddr") or 0)
+                srcaddr = _safe_int(v.get("srcaddr"), 0)
                 srctag = str(v.get("srctag") or "").replace("|", " ").strip()
                 emerg_flag = "1" if self.emerg else "0"
                 self.voice_recent_until = time.monotonic() + 4.0
@@ -1625,23 +1657,27 @@ class LinScanApp(tk.Tk):
         def save(activate: bool) -> None:
             sel = [(tg, nm) for tg, nm in items if vars_m[tg].get()]
             body = "# Favorite Talkgroups (managed by LinScan-OP25)\n" + "".join(f"{tg}\t# {nm}\n" for tg, nm in sel)
-            atomic_write(NIGHT_FILE, body)
-            if activate and sel:
-                atomic_write(self.white_file, "\n".join(tg for tg, _ in sel) + "\n")
-                self.night_on, self.hold_on, self.hold_tg = True, False, ""
-                self.h_btn.config(text="[H] HOLD TG", bg="#111")
-                self.n_btn.config(text=f"[F] FAVS ({len(sel)})", bg="#003366")
-                if self.eng.op25_hold_tgid:
-                    self.eng.send_http("hold", 0)
-                self.eng.send_http("reload", 0)
-            elif self.night_on:
-                atomic_write(self.white_file, ("\n".join(tg for tg, _ in sel) + "\n") if sel else "")
-                if not sel:
-                    self.night_on = False
-                    self.n_btn.config(text="[F] FAVORITES", bg="#111")
-                else:
+            try:
+                atomic_write(NIGHT_FILE, body)
+                if activate and sel:
+                    atomic_write(self.white_file, "\n".join(tg for tg, _ in sel) + "\n")
+                    self.night_on, self.hold_on, self.hold_tg = True, False, ""
+                    self.h_btn.config(text="[H] HOLD TG", bg="#111")
                     self.n_btn.config(text=f"[F] FAVS ({len(sel)})", bg="#003366")
-                self.eng.send_http("reload", 0)
+                    if self.eng.op25_hold_tgid:
+                        self.eng.send_http("hold", 0)
+                    self.eng.send_http("reload", 0)
+                elif self.night_on:
+                    atomic_write(self.white_file, ("\n".join(tg for tg, _ in sel) + "\n") if sel else "")
+                    if not sel:
+                        self.night_on = False
+                        self.n_btn.config(text="[F] FAVORITES", bg="#111")
+                    else:
+                        self.n_btn.config(text=f"[F] FAVS ({len(sel)})", bg="#003366")
+                    self.eng.send_http("reload", 0)
+            except OSError as exc:
+                messagebox.showerror("Save Failed", f"Could not write favorites/whitelist:\n{exc}", parent=win)
+                return
             win.destroy()
 
         q_var.trace_add("write", draw)
@@ -1675,7 +1711,10 @@ class LinScanApp(tk.Tk):
         ent.focus_set()
 
     def toggle_night(self) -> None:
-        NIGHT_FILE.touch(exist_ok=True)
+        try:
+            NIGHT_FILE.touch(exist_ok=True)
+        except OSError:
+            pass
         if not self.night_on:
             ids: list[str] = []
             for ln in NIGHT_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -1685,14 +1724,20 @@ class LinScanApp(tk.Tk):
             if not ids:
                 self.edit_night()
                 return
-            atomic_write(self.white_file, "\n".join(ids) + "\n")
+            try:
+                atomic_write(self.white_file, "\n".join(ids) + "\n")
+            except OSError:
+                return
             self.night_on, self.hold_on, self.hold_tg = True, False, ""
             self.h_btn.config(text="[H] HOLD TG", bg="#111")
             self.n_btn.config(text=f"[F] FAVS ({len(ids)})", bg="#003366")
             if self.eng.op25_hold_tgid:
                 self.eng.send_http("hold", 0)
         else:
-            atomic_write(self.white_file, "")
+            try:
+                atomic_write(self.white_file, "")
+            except OSError:
+                return
             self.night_on, self.hold_on, self.hold_tg = False, False, ""
             self.n_btn.config(text="[F] FAVORITES", bg="#111")
         self.eng.send_http("reload", 0)
@@ -1702,16 +1747,23 @@ class LinScanApp(tk.Tk):
             t = tg or self._tgt()
             if not t or not str(t).isdigit():
                 return
-            self.hold_tg = str(t)
+            t_s = str(t)
+            try:
+                atomic_write(self.white_file, f"{t_s}\n")
+            except OSError:
+                return
+            self.hold_tg = t_s
             self.hold_on = True
             self.night_on = False
-            atomic_write(self.white_file, f"{self.hold_tg}\n")
             self.eng.send_http("reload", 0)
             self.eng.send_http("hold", int(self.hold_tg))
             self.n_btn.config(text="[F] FAVORITES", bg="#111")
             self.h_btn.config(text=f"[H] HOLDING: {self.hold_tg}", bg="#990000")
         else:
-            atomic_write(self.white_file, "")
+            try:
+                atomic_write(self.white_file, "")
+            except OSError:
+                return
             self.hold_on = False
             self.hold_tg = ""
             if self.eng.op25_hold_tgid:
@@ -1734,12 +1786,30 @@ class LinScanApp(tk.Tk):
             cur_ids = {x.split()[0] for x in cur}
             if t_s not in cur_ids:
                 cur.append(t_s)
-                atomic_write(self.black_file, "\n".join(cur) + "\n")
+                try:
+                    atomic_write(self.black_file, "\n".join(cur) + "\n")
+                except OSError:
+                    return
+            # Avoid deadlocking OP25 by releasing Hold if locking out the held talkgroup
+            if self.hold_on and self.hold_tg == t_s:
+                try:
+                    atomic_write(self.white_file, "")
+                except OSError:
+                    pass
+                self.hold_on = False
+                self.hold_tg = ""
+                self.h_btn.config(text="[H] HOLD TG", bg="#111")
+                if self.eng.op25_hold_tgid:
+                    self.eng.send_http("hold", 0)
+                self.eng.send_http("reload", 0)
             self.eng.send_http("lockout", int(t_s))
             self._sk = self._count_skips()
 
     def clr_skips(self) -> None:
-        atomic_write(self.black_file, "")
+        try:
+            atomic_write(self.black_file, "")
+        except OSError:
+            return
         self._sk = 0
         self.eng.send_http("reload", 0)
 
@@ -1757,6 +1827,22 @@ class LinScanApp(tk.Tk):
                 raw_u = self.uids.get(tg, "---")
                 vals[6] = self.rids.get(raw_u, raw_u)
                 self.tree.item(tg, values=vals, tags=(tag,))
+        for cid, raw_u in list(self._call_uid.items()):
+            if self.h_tree.exists(cid):
+                vals = list(self.h_tree.item(cid, "values"))
+                tg = str(vals[5]) if len(vals) > 5 else ""
+                if tg:
+                    ag = self.agencies.get(tg, f"Unknown ({tg})")
+                    tag, dep = classify_dept(ag)
+                    if vals[2].startswith("EMERGENCY // "):
+                        tag = "emerg"
+                        dep = f"EMERGENCY // {dep}"
+                    vals[2] = dep
+                    vals[3] = ag
+                else:
+                    tag = self.h_tree.item(cid, "tags")[0] if self.h_tree.item(cid, "tags") else "other"
+                vals[6] = self.rids.get(raw_u, raw_u)
+                self.h_tree.item(cid, values=vals, tags=(tag,))
         for raw_u in list(self.u_cnt.keys()):
             if self.u_tree.exists(raw_u):
                 vals = list(self.u_tree.item(raw_u, "values"))
@@ -2098,7 +2184,12 @@ class LinScanApp(tk.Tk):
         )
 
         if now_m >= self._theme_toast_until:
-            rec_s = ("● ISO" if self.eng.audio_iso else "● LIVE") if self.eng.rec_ok else "⚠ RESTARTING"
+            if not self.eng.has_ffmpeg:
+                rec_s = "NO FFMPEG"
+            elif self.eng.rec_ok:
+                rec_s = "● ISO" if self.eng.audio_iso else "● LIVE"
+            else:
+                rec_s = "⚠ RESTARTING"
             self._sl("info", self.info_lbl, text=f"CALLS: {self.total_calls} | LOCKS: {self._sk} | REC: {rec_s}")
 
         dt = (now_m - self.last_v) if self.last_v > 0.0 else (VOICE_ACTIVE_HOLD_SEC + 1.0)

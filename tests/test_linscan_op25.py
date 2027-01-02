@@ -854,6 +854,52 @@ class TestAppLogicHeadless(unittest.TestCase):
             app._sync_lcd(act=False)
             self.assertIn("CC STALL", app.lcd.items[app.l_sig]["text"])
 
+    def test_lockout_held_tg_releases_hold_and_reload_updates_history(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app = self._make_stub_app(Path(td))
+            app._parse("HTTP|12:00:01|1001|852.000000|555111", now_mono=10.0)
+            app.toggle_hold("1001")
+            self.assertTrue(app.hold_on)
+            self.assertEqual(app.hold_tg, "1001")
+
+            # Locking out the currently held TG must clear Hold + white.tsv so OP25 doesn't deadlock
+            app.eng.op25_hold_tgid = 1001
+            app.eng.send_http.reset_mock()
+            app.skip_tg("1001")
+            self.assertFalse(app.hold_on)
+            self.assertEqual(app.hold_tg, "")
+            self.assertEqual(app.white_file.read_text(encoding="utf-8"), "")
+            self.assertEqual(app.black_file.read_text(encoding="utf-8").strip(), "1001")
+            sent = [c.args for c in app.eng.send_http.call_args_list]
+            self.assertEqual(sent, [("hold", 0), ("reload", 0), ("lockout", 1001)])
+
+            # Reloading rids.tsv must refresh UID aliases in Summary, History, and UID tabs
+            app.rid_file.write_text("555111\tCar 12\n", encoding="utf-8")
+            app.reload_files()
+            self.assertEqual(app.tree.set("1001", "uid"), "Car 12")
+            self.assertEqual(app.h_tree.set("c_1", "uid"), "Car 12")
+            self.assertEqual(app.u_tree.set("555111", "alias"), "Car 12")
+
+    def test_malformed_http_int_fields_do_not_crash_parser(self) -> None:
+        q: queue.Queue = queue.Queue()
+        eng = app_mod.OP25Engine(q, "config.example.json")
+        payload = json.dumps([
+            {
+                "json_type": "channel_update",
+                "0": {
+                    "freq": 852000000,
+                    "tgid": "1001",
+                    "tag": "Dispatch",
+                    "srcaddr": "---",
+                    "hold_tgid": "None",
+                    "error": "bad",
+                },
+            }
+        ])
+        eng._process_http_json(payload)
+        msg = q.get_nowait()
+        self.assertIn("|1001|852.000000|0|", msg)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
