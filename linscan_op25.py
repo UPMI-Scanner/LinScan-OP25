@@ -1080,7 +1080,7 @@ class LinScanApp(tk.Tk):
         hdr.pack(fill=tk.X, padx=14, pady=4)
         tk.Label(
             hdr,
-            text="P25 DIGITAL TRUNKED SCANNER // LINSCAN-OP25",
+            text="P25 DIGITAL // LINSCAN-OP25",
             fg="#CCCCCC",
             bg="#161616",
             font=("sans-serif", 13, "bold"),
